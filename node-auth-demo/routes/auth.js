@@ -1,79 +1,97 @@
 // routes/auth.js
 const express = require('express');
-const bcrypt = require('bcrypt');
+const router = express.Router();
+const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const db = require('../db');
+const sqlite3 = require('sqlite3').verbose();
+const fs = require('fs');
 require('dotenv').config();
 
-const router = express.Router();
-const JWT_SECRET = process.env.JWT_SECRET || 'secret';
+const DB_FILE = process.env.DB_FILE || './data/db.sqlite3';
 
-// helper: find user
-function findUserByUsernameOrEmail(identifier) {
-  return db.prepare('SELECT * FROM users WHERE username = ? OR email = ?').get(identifier, identifier);
-}
+// Ensure data folder exists
+if (!fs.existsSync('./data')) fs.mkdirSync('./data');
 
-// REGISTER
-router.post('/register', async (req, res) => {
-  try {
-    const { username, email, password } = req.body;
-    if (!username || !email || !password) return res.status(400).json({ message: 'username, email and password are required' });
+// Connect to database
+const db = new sqlite3.Database(DB_FILE);
 
-    // check existing
-    const exists = db.prepare('SELECT id FROM users WHERE username = ? OR email = ?').get(username, email);
-    if (exists) return res.status(409).json({ message: 'username or email already taken' });
+db.run(`
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE,
+    email TEXT UNIQUE,
+    password TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  )
+`);
 
-    const hashed = await bcrypt.hash(password, 10);
-    const info = db.prepare('INSERT INTO users (username, email, password) VALUES (?, ?, ?)').run(username, email, hashed);
+// === Register ===
+router.post('/register', (req, res) => {
+  const { username, email, password } = req.body;
+  if (!username || !email || !password)
+    return res.status(400).json({ error: 'All fields required' });
 
-    const user = db.prepare('SELECT id, username, email, created_at FROM users WHERE id = ?').get(info.lastInsertRowid);
-    res.status(201).json({ user });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'server error' });
-  }
+  const hashed = bcrypt.hashSync(password, 10);
+  const query = `INSERT INTO users (username, email, password) VALUES (?, ?, ?)`;
+
+  db.run(query, [username, email, hashed], function (err) {
+    if (err) {
+      if (err.message.includes('UNIQUE'))
+        return res.status(400).json({ error: 'User already exists' });
+      return res.status(500).json({ error: err.message });
+    }
+
+    res.status(201).json({
+      user: { id: this.lastID, username, email, created_at: new Date() },
+    });
+  });
 });
 
-// LOGIN
-router.post('/login', async (req, res) => {
-  try {
-    const { identifier, password } = req.body; // identifier = username or email
-    if (!identifier || !password) return res.status(400).json({ message: 'identifier and password required' });
+// === Login ===
+router.post('/login', (req, res) => {
+  const { identifier, password } = req.body;
+  if (!identifier || !password)
+    return res.status(400).json({ error: 'Identifier and password required' });
 
-    const user = findUserByUsernameOrEmail(identifier);
-    if (!user) return res.status(401).json({ message: 'invalid credentials' });
+  db.get(
+    `SELECT * FROM users WHERE username = ? OR email = ?`,
+    [identifier, identifier],
+    (err, user) => {
+      if (err) return res.status(500).json({ error: err.message });
+      if (!user) return res.status(401).json({ error: 'User not found' });
 
-    const ok = await bcrypt.compare(password, user.password);
-    if (!ok) return res.status(401).json({ message: 'invalid credentials' });
+      const valid = bcrypt.compareSync(password, user.password);
+      if (!valid) return res.status(401).json({ error: 'Invalid password' });
 
-    const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET, { expiresIn: '1h' });
-    res.json({ token });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'server error' });
-  }
+      const token = jwt.sign(
+        { id: user.id, username: user.username },
+        process.env.JWT_SECRET,
+        { expiresIn: '2h' }
+      );
+
+      res.json({ token });
+    }
+  );
 });
 
-// Protected example
-function authMiddleware(req, res, next) {
-  const auth = req.headers.authorization;
-  if (!auth) return res.status(401).json({ message: 'no token provided' });
-  const parts = auth.split(' ');
-  if (parts.length !== 2 || parts[0] !== 'Bearer') return res.status(401).json({ message: 'invalid auth header' });
+// === Protected route ===
+router.get('/profile', (req, res) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'Missing token' });
 
-  const token = parts[1];
-  try {
-    const payload = jwt.verify(token, JWT_SECRET);
-    req.user = payload;
-    next();
-  } catch (e) {
-    return res.status(401).json({ message: 'invalid or expired token' });
-  }
-}
+  jwt.verify(token, process.env.JWT_SECRET, (err, decoded) => {
+    if (err) return res.status(403).json({ error: 'Invalid token' });
 
-router.get('/profile', authMiddleware, (req, res) => {
-  const user = db.prepare('SELECT id, username, email, created_at FROM users WHERE id = ?').get(req.user.id);
-  res.json({ user });
+    db.get(
+      `SELECT id, username, email, created_at FROM users WHERE id = ?`,
+      [decoded.id],
+      (err, user) => {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json(user);
+      }
+    );
+  });
 });
 
 module.exports = router;
